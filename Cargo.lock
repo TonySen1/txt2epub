@@ -6201,7 +6201,7 @@ dependencies = [
 
 [[package]]
 name = "t2e-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui-kit",
  "rfd",
@@ -6210,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "t2e-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "t2e-core",
@@ -6218,7 +6218,7 @@ dependencies = [
 
 [[package]]
 name = "t2e-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chardetng",
  "chrono",
