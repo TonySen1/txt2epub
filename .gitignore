@@ -1,0 +1,10 @@
+# Rust 构建产物
+/target/
+**/*.rs.bk
+*.pdb
+
+# 本地临时文件
+*.epub
+!docs/**/*.epub
+*.log
+Thumbs.db

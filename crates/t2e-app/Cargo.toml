@@ -1,0 +1,16 @@
+[package]
+name = "t2e-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "TXT to EPUB desktop app built with GPUI."
+
+[[bin]]
+name = "t2e-app"
+path = "src/main.rs"
+
+[dependencies]
+t2e-core.workspace = true
+gpui-kit.workspace = true
+rfd.workspace = true

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/t2e-core", "crates/t2e-cli", "crates/t2e-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+t2e-core = { path = "crates/t2e-core" }
+anyhow = "1"
+thiserror = "2"
+regex = "1"
+chardetng = "0.1"
+encoding_rs = "0.8"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+resvg = "0.46"
+usvg = "0.46"
+tiny-skia = "0.11"
+gpui-kit = "=0.9.0"
+rfd = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[patch.crates-io]
+# gpui-kit 0.9.0 固定依赖 gpui-pre-windows 0.3.11，该版本只在此 fork 中存在。
+gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "6b0249034d0258d2485fef610ac188eb83737ffd" }

@@ -1,0 +1,1020 @@
+//! 主视图：单窗口、单任务的状态机，重活全部丢到后台线程。
+
+use crate::preview::{self, Block};
+use crate::theme as t;
+use crate::ui;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use t2e_core::chapter::{ChapterOptions, DetectionMode};
+use t2e_core::{ConvertOptions, CoverOptions, Document, Meta, Outline, Progress, SourceInfo, Summary};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Stage {
+    Empty,
+    Loading,
+    Ready,
+    Converting,
+    Done,
+    Failed,
+}
+
+/// 后台线程与界面之间唯一的通道：只放消息，不碰界面。
+#[derive(Default)]
+struct Bridge {
+    messages: Mutex<Vec<Message>>,
+}
+
+enum Message {
+    Loaded(Option<Document>, Option<SourceInfo>, Option<String>),
+    Outlined(Outline),
+    Progress(usize, usize),
+    Finished(Summary),
+    Failed(String),
+}
+
+impl Bridge {
+    fn push(&self, message: Message) {
+        if let Ok(mut queue) = self.messages.lock() {
+            queue.push(message);
+        }
+    }
+
+    fn drain(&self) -> Vec<Message> {
+        match self.messages.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+pub struct AppRoot {
+    stage: Stage,
+    doc: Option<Arc<Document>>,
+    info: Option<SourceInfo>,
+    outline: Option<Arc<Outline>>,
+    selected: usize,
+    blocks: Vec<Block>,
+
+    title_input: Entity<InputState>,
+    author_input: Entity<InputState>,
+    lang_input: Entity<InputState>,
+    regex_input: Entity<InputState>,
+
+    mode: DetectionMode,
+    max_chars: usize,
+    indent_em: f32,
+    justify: bool,
+    cover: bool,
+    output: Option<PathBuf>,
+
+    bridge: Arc<Bridge>,
+    cancel: Arc<AtomicBool>,
+    writing: (usize, usize),
+    summary: Option<Summary>,
+    error: Option<String>,
+    status: String,
+    elapsed_ms: u128,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AppRoot {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, preload: Option<String>) -> Self {
+        let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("默认取文件名"));
+        let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("佚名"));
+        let lang_input = cx.new(|cx| InputState::new(window, cx).placeholder("zh"));
+        let regex_input = cx.new(|cx| InputState::new(window, cx).placeholder("^第.{1,6}章"));
+
+        let mut this = Self {
+            stage: Stage::Empty,
+            doc: None,
+            info: None,
+            outline: None,
+            selected: 0,
+            blocks: Vec::new(),
+            title_input,
+            author_input,
+            lang_input,
+            regex_input,
+            mode: DetectionMode::Auto,
+            max_chars: 40_000,
+            indent_em: 2.0,
+            justify: true,
+            cover: false,
+            output: None,
+            bridge: Arc::new(Bridge::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            writing: (0, 0),
+            summary: None,
+            error: None,
+            status: "就绪".to_string(),
+            elapsed_ms: 0,
+            _subscriptions: Vec::new(),
+        };
+
+        // 正则输入回车即重新识别
+        let regex_sub =
+            cx.subscribe_in(&this.regex_input, window, |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_pattern(window, cx);
+                }
+            });
+        this._subscriptions.push(regex_sub);
+
+        this.pump(window, cx);
+
+        if let Some(path) = preload {
+            this.load_path(PathBuf::from(path), window, cx);
+        }
+        this
+    }
+
+    /// 前台循环：把后台线程的消息搬进界面状态。
+    fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bridge = self.bridge.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let messages = bridge.drain();
+                if messages.is_empty() {
+                    continue;
+                }
+                let alive = this
+                    .update_in(cx, |this, window, cx| this.apply(messages, window, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply(&mut self, messages: Vec<Message>, window: &mut Window, cx: &mut Context<Self>) {
+        for message in messages {
+            match message {
+                Message::Loaded(doc, info, error) => match (doc, info) {
+                    (Some(doc), Some(info)) => {
+                        if let Some(stem) = info.path.file_stem().and_then(|s| s.to_str()) {
+                            let title = stem.to_string();
+                            if self.title_input.read(cx).value().is_empty() {
+                                self.title_input.update(cx, |state, cx| {
+                                    state.set_value(title, window, cx);
+                                });
+                            }
+                        }
+                        self.output = Some(t2e_core::default_output_path(&info.path));
+                        self.doc = Some(Arc::new(doc));
+                        self.info = Some(info);
+                        self.stage = Stage::Loading;
+                        self.error = None;
+                        self.summary = None;
+                        self.elapsed_ms = 0;
+                        self.start_outline();
+                    }
+                    _ => {
+                        self.stage = Stage::Failed;
+                        self.error = Some(error.unwrap_or_else(|| "无法读取该文件".to_string()));
+                        self.status = "读取失败".to_string();
+                    }
+                },
+                Message::Outlined(outline) => {
+                    self.selected = self.selected.min(outline.chapters.len().saturating_sub(1));
+                    self.outline = Some(Arc::new(outline));
+                    self.stage = Stage::Ready;
+                    self.status = self.status_text();
+                    self.refresh_preview();
+                }
+                Message::Progress(index, total) => {
+                    self.writing = (index, total);
+                    self.status = format!("正在写入第 {} / {} 章", index, total);
+                }
+                Message::Finished(summary) => {
+                    self.elapsed_ms = summary.elapsed_ms;
+                    self.status = format!(
+                        "已转换 {} 章 · {:.1} MB",
+                        summary.chapters,
+                        summary.bytes as f64 / 1_048_576.0
+                    );
+                    self.summary = Some(summary);
+                    self.stage = Stage::Done;
+                }
+                Message::Failed(message) => {
+                    self.stage = Stage::Failed;
+                    self.error = Some(message);
+                    self.status = "转换失败".to_string();
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn status_text(&self) -> String {
+        match (&self.outline, &self.info) {
+            (Some(outline), Some(info)) => format!(
+                "{} 章 · {} 字 · {} · {}",
+                outline.chapters.len(),
+                outline.total_chars,
+                outline.detected_by,
+                info.encoding
+            ),
+            _ => "就绪".to_string(),
+        }
+    }
+
+    fn typography(&self) -> t2e_core::TypographyOptions {
+        t2e_core::TypographyOptions { indent_em: self.indent_em, justify: self.justify, ..Default::default() }
+    }
+
+    fn meta(&self, cx: &App) -> Meta {
+        let title = self.title_input.read(cx).value().to_string();
+        let author = self.author_input.read(cx).value().to_string();
+        let language = self.lang_input.read(cx).value().to_string();
+        let title = if title.trim().is_empty() {
+            self.info
+                .as_ref()
+                .and_then(|info| info.path.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                .unwrap_or_else(|| "未命名".to_string())
+        } else {
+            title
+        };
+        let mut meta = Meta::new(title);
+        if !author.trim().is_empty() {
+            meta.author = author;
+        }
+        if !language.trim().is_empty() {
+            meta.language = language;
+        }
+        meta
+    }
+
+    fn start_outline(&mut self) {
+        let Some(doc) = self.doc.clone() else { return };
+        let options = self.chapter_options_pending();
+        let bridge = self.bridge.clone();
+        self.status = "正在解析章节".to_string();
+        std::thread::spawn(move || match doc.outline(&options) {
+            Ok(outline) => bridge.push(Message::Outlined(outline)),
+            Err(error) => bridge.push(Message::Failed(error.to_string())),
+        });
+    }
+
+    /// 后台线程里读不到界面输入，这里用最近一次同步过的正则文本。
+    fn chapter_options_pending(&self) -> ChapterOptions {
+        ChapterOptions {
+            mode: self.mode.clone(),
+            max_chapter_chars: self.max_chars,
+            ..Default::default()
+        }
+    }
+
+    fn refresh_preview(&mut self) {
+        self.blocks = match (&self.doc, &self.outline) {
+            (Some(doc), Some(outline)) if !outline.chapters.is_empty() => {
+                let html = doc.preview(outline, self.selected, &self.typography());
+                preview::parse(&html)
+            }
+            _ => Vec::new(),
+        };
+    }
+
+    fn load_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.stage = Stage::Loading;
+        self.status = "正在读取文件".to_string();
+        self.error = None;
+        self.selected = 0;
+        let _ = window;
+        let bridge = self.bridge.clone();
+        let input = path.clone();
+        cx.notify();
+        std::thread::spawn(move || match Document::load(&input) {
+            Ok(doc) => {
+                let info = doc.info().clone();
+                bridge.push(Message::Loaded(Some(doc), Some(info), None));
+            }
+            Err(error) => bridge.push(Message::Loaded(None, None, Some(error.to_string()))),
+        });
+    }
+
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("文本文件", &["txt"])
+            .set_title("选择 TXT 文件")
+            .pick_file();
+        if let Some(path) = picked {
+            self.load_path(path, window, cx);
+        }
+    }
+
+    fn choose_output(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut dialog = rfd::FileDialog::new().add_filter("EPUB", &["epub"]);
+        if let Some(current) = &self.output {
+            if let Some(parent) = current.parent() {
+                dialog = dialog.set_directory(parent);
+            }
+            if let Some(name) = current.file_name().and_then(|n| n.to_str()) {
+                dialog = dialog.set_file_name(name);
+            }
+        }
+        if let Some(path) = dialog.save_file() {
+            self.output = Some(path);
+            cx.notify();
+        }
+    }
+
+    fn start_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(doc), Some(output)) = (self.doc.clone(), self.output.clone()) else { return };
+        let options = build_options(
+            self.meta(cx),
+            self.chapter_options_pending(),
+            self.typography(),
+            self.cover,
+        );
+        let bridge = self.bridge.clone();
+        self.cancel.store(false, Ordering::SeqCst);
+        t2e_core::cancel::reset();
+        self.stage = Stage::Converting;
+        self.writing = (0, 0);
+        self.status = "正在转换".to_string();
+        let cancel = self.cancel.clone();
+        let _ = window;
+        cx.notify();
+        std::thread::spawn(move || {
+            let mut report = |progress: Progress| {
+                if let Progress::Writing { index, total } = progress {
+                    bridge.push(Message::Progress(index, total));
+                }
+            };
+            let result = doc.convert(&output, &options, &mut report);
+            if cancel.load(Ordering::SeqCst) {
+                bridge.push(Message::Failed("已取消转换".to_string()));
+                return;
+            }
+            match result {
+                Ok(summary) => bridge.push(Message::Finished(summary)),
+                Err(error) => bridge.push(Message::Failed(error.to_string())),
+            }
+        });
+    }
+
+    fn cancel_convert(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::SeqCst);
+        t2e_core::cancel::cancel_all();
+        self.status = "正在取消".to_string();
+        cx.notify();
+    }
+
+    fn apply_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pattern = self.regex_input.read(cx).value().to_string();
+        // 正则文本随 mode 一起保存，后台线程直接读 mode
+        self.mode = DetectionMode::Pattern(pattern);
+        self.start_outline();
+        let _ = window;
+        cx.notify();
+    }
+
+    fn set_selected(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.selected != index {
+            self.selected = index;
+            self.refresh_preview();
+            cx.notify();
+        }
+    }
+
+    fn reveal(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if let Some(summary) = &self.summary {
+            let path = summary.output.clone();
+            let mut command = std::process::Command::new("explorer.exe");
+            command.arg(format!("/select,{}", path.display()));
+            let _ = command.spawn();
+        }
+    }
+}
+
+impl Render for AppRoot {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = matches!(self.stage, Stage::Ready | Stage::Done);
+        let converting = self.stage == Stage::Converting;
+
+        let header = div()
+            .h(px(56.0))
+            .px_6()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(t::hairline(0.07))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t::color(t::TEXT))
+                            .child("TXT to EPUB"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t::color(t::TEXT_MUTED))
+                            .child("纯文本转 EPUB 3"),
+                    ),
+            )
+            .child({
+                let open_entity = cx.entity();
+                let convert_entity = cx.entity();
+                let cancel_entity = cx.entity();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::action_button("open", "打开 TXT", false, !converting, move |_, window, cx| {
+                        open_entity.update(cx, |this, cx| this.choose_file(window, cx));
+                    }))
+                    .when(converting, |this| {
+                        this.child(ui::action_button("cancel", "取消", false, true, move |_, window, cx| {
+                            cancel_entity.update(cx, |this, cx| this.cancel_convert(window, cx));
+                        }))
+                    })
+                    .when(!converting, |this| {
+                        this.child(ui::action_button("convert", "转换并保存", true, ready, move |_, window, cx| {
+                            convert_entity.update(cx, |this, cx| this.start_convert(window, cx));
+                        }))
+                    })
+            });
+
+        let (index, total) = self.writing;
+        let fraction = if total == 0 { 0.0 } else { index as f32 / total as f32 };
+
+        let file_card = self.render_file_card();
+        let has_outline = self.outline.is_some();
+
+        let left = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .gap_4()
+            .p_6()
+            .child(file_card)
+            .when(has_outline, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_4()
+                        .child(self.render_outline(cx))
+                        .child(self.render_preview()),
+                )
+            });
+
+        let rail = self.render_rail(cx);
+        let status = self.render_status(cx);
+
+        div()
+            .id("root")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(t::color(0x161412)) )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let picked = paths
+                    .paths()
+                    .iter()
+                    .find(|path| {
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+                    })
+                    .cloned();
+                if let Some(path) = picked {
+                    this.load_path(path, window, cx);
+                }
+            }))
+            .bg(t::color(t::CANVAS))
+            .text_color(t::color(t::TEXT))
+            .child(header)
+            .when(converting, |this| this.child(ui::progress_bar(fraction)))
+            .when(self.error.is_some(), |this| this.child(self.render_error()))
+            .child(div().flex().flex_row().flex_1().min_h_0().min_w_0().overflow_hidden().child(left).child(rail))
+            .child(status)
+    }
+}
+
+impl AppRoot {
+    fn render_error(&self) -> Div {
+        let message = self.error.clone().unwrap_or_default();
+        div()
+            .mx_6()
+            .mt_3()
+            .pl_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(t::color(t::RAISED))
+            .border_l_2()
+            .border_color(t::color(t::DANGER))
+            .child(div().text_size(px(12.0)).text_color(t::color(0xE0C3BF)).child(message))
+    }
+
+    fn render_file_card(&self) -> Div {
+        let card = div().w_full().rounded(px(10.0)).bg(t::color(t::SURFACE)).p_6();
+        let card = if self.info.is_none() { card.min_h(px(240.0)) } else { card };
+
+        match (&self.info, &self.outline) {
+            (Some(info), _) => {
+                let name = info
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("未命名")
+                    .to_string();
+                let chapters = self.outline.as_ref().map(|o| o.chapters.len()).unwrap_or(0);
+                let chars = self.outline.as_ref().map(|o| o.total_chars).unwrap_or(0);
+                let size = format!("{:.1} MB", info.bytes as f64 / 1_048_576.0);
+                let detected = self.outline.as_ref().map(|o| o.detected_by).unwrap_or("");
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t::color(t::TEXT))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(ui::chip(info.encoding, false))
+                                .child(ui::chip(size, false))
+                                .child(ui::chip(format!("{} 章", chapters), false))
+                                .child(ui::chip(format!("{} 字", chars), false))
+                                .when(!detected.is_empty(), |this| {
+                                    this.child(ui::chip(detected.to_string(), true))
+                                }),
+                        ),
+                )
+            }
+            _ => card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_10()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(t::color(t::TEXT_SECONDARY))
+                            .child("把 .txt 拖进来，或点右上角「打开 TXT」"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t::color(t::TEXT_MUTED))
+                            .child("支持 UTF-8 / GBK / Big5，自动识别章节"),
+                    ),
+            ),
+        }
+    }
+
+    fn render_outline(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = div()
+            .id("outline-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+
+        if let Some(outline) = &self.outline {
+            for (index, chapter) in outline.chapters.iter().enumerate() {
+                let selected = index == self.selected;
+                let title =
+                    if chapter.title.is_empty() { "正文".to_string() } else { chapter.title.clone() };
+                let entity = cx.entity();
+                let chars = chapter.chars;
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("chapter-{}", index)))
+                        .h(px(34.0))
+                        .pl_3()
+                        .pr_3()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .border_l_2()
+                        .border_color(t::color(if selected { t::ACCENT } else { t::SURFACE }))
+                        .bg(t::color(if selected { t::RAISED } else { t::SURFACE }))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(t::color(t::RAISED)))
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.set_selected(index, cx));
+                        })
+                        .child(
+                            div()
+                                .w(px(28.0))
+                                .text_size(px(11.0))
+                                .font_family("Consolas")
+                                .text_color(t::color(t::TEXT_MUTED))
+                                .child(format!("{:02}", index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .text_color(t::color(if selected { t::TEXT } else { 0xC9C9C9 }))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_family("Consolas")
+                                .text_color(t::color(t::TEXT_MUTED))
+                                .child(format!("{}", chars)),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .w(px(300.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(ui::section_label("章节结构"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(10.0))
+                    .bg(t::color(t::SURFACE))
+                    .child(list),
+            )
+    }
+
+    fn render_preview(&self) -> Div {
+        let mut body = div()
+            .id("preview-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_2()
+            .font_family("Source Han Serif SC");
+
+        if self.blocks.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(t::color(t::TEXT_MUTED))
+                    .child("选择左侧章节查看排版预览"),
+            );
+        }
+
+        for block in &self.blocks {
+            body = match block {
+                Block::Heading(text) => body.child(
+                    div()
+                        .py_2()
+                        .text_size(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t::color(t::TEXT))
+                        .child(text.clone()),
+                ),
+                Block::Paragraph(text) => {
+                    let indent = "\u{3000}".repeat(self.indent_em as usize);
+                    body.child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(t::color(0xD2D2D2))
+                            .child(format!("{}{}", indent, text)),
+                    )
+                }
+                Block::Break => body.child(
+                    div().h(px(1.0)).w(px(64.0)).my_2().bg(t::color(0x3A3A3A)),
+                ),
+            };
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(ui::section_label("排版预览"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(10.0))
+                    .bg(t::color(t::SUNKEN))
+                    .child(body),
+            )
+    }
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> Div {
+        let auto = self.mode == DetectionMode::Auto;
+        let by_size = self.mode == DetectionMode::BySize;
+        let by_pattern = matches!(self.mode, DetectionMode::Pattern(_));
+
+        let mode_entity_auto = cx.entity();
+        let mode_entity_size = cx.entity();
+        let mode_entity_regex = cx.entity();
+        let indent_entity_1 = cx.entity();
+        let indent_entity_2 = cx.entity();
+        let indent_entity_3 = cx.entity();
+        let justify_entity = cx.entity();
+        let cover_entity = cx.entity();
+        let output_entity = cx.entity();
+
+        div()
+            .w(px(320.0))
+            .flex_shrink_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(t::color(t::SURFACE))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .border_l_1()
+            .border_color(t::hairline(0.07))
+            // 元数据
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::section_label("元数据"))
+                    .child(div().w_full().child(Input::new(&self.title_input)))
+                    .child(div().w_full().child(Input::new(&self.author_input)))
+                    .child(div().w_full().child(Input::new(&self.lang_input))),
+            )
+            // 章节识别
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::section_label("章节识别"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(ui::segment("mode-auto", "自动", auto, move |_, _, cx| {
+                                mode_entity_auto.update(cx, |this, cx| {
+                                    this.mode = DetectionMode::Auto;
+                                    this.start_outline();
+                                    cx.notify();
+                                });
+                            }))
+                            .child(ui::segment("mode-size", "按大小", by_size, move |_, _, cx| {
+                                mode_entity_size.update(cx, |this, cx| {
+                                    this.mode = DetectionMode::BySize;
+                                    this.start_outline();
+                                    cx.notify();
+                                });
+                            }))
+                            .child(ui::segment("mode-regex", "正则", by_pattern, move |_, window, cx| {
+                                mode_entity_regex.update(cx, |this, cx| this.apply_pattern(window, cx));
+                            })),
+                    )
+                    .when(by_pattern, |this| this.child(div().w_full().child(Input::new(&self.regex_input))))
+                    .child(ui::stat_row("单章上限", format!("{} 字", self.max_chars))),
+            )
+            // 排版
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::section_label("排版"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(ui::segment("indent-1", "1 em", self.indent_em == 1.0, move |_, _, cx| {
+                                indent_entity_1.update(cx, |this, cx| {
+                                    this.indent_em = 1.0;
+                                    this.refresh_preview();
+                                    cx.notify();
+                                });
+                            }))
+                            .child(ui::segment("indent-2", "2 em", self.indent_em == 2.0, move |_, _, cx| {
+                                indent_entity_2.update(cx, |this, cx| {
+                                    this.indent_em = 2.0;
+                                    this.refresh_preview();
+                                    cx.notify();
+                                });
+                            }))
+                            .child(ui::segment("indent-3", "3 em", self.indent_em == 3.0, move |_, _, cx| {
+                                indent_entity_3.update(cx, |this, cx| {
+                                    this.indent_em = 3.0;
+                                    this.refresh_preview();
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(ui::muted("两端对齐"))
+                            .child(ui::toggle("justify", self.justify, move |_, _, cx| {
+                                justify_entity.update(cx, |this, cx| {
+                                    this.justify = !this.justify;
+                                    this.refresh_preview();
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+            )
+            // 封面与输出
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::section_label("封面与输出"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(ui::muted("自动生成封面"))
+                            .child(ui::toggle("cover", self.cover, move |_, _, cx| {
+                                cover_entity.update(cx, |this, cx| {
+                                    this.cover = !this.cover;
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family("Consolas")
+                            .text_color(t::color(t::TEXT_MUTED))
+                            .child(
+                                self.output
+                                    .as_ref()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| "尚未选择输出位置".to_string()),
+                            ),
+                    )
+                    .child(ui::text_button("choose-output", "更改位置", move |_, window, cx| {
+                        output_entity.update(cx, |this, cx| this.choose_output(window, cx));
+                    })),
+            )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+        let tone = match self.stage {
+            Stage::Done => t::SUCCESS,
+            Stage::Failed => t::DANGER,
+            _ => t::TEXT_SECONDARY,
+        };
+        let elapsed = if self.elapsed_ms > 0 { format!("{} ms", self.elapsed_ms) } else { String::new() };
+        let done = self.stage == Stage::Done;
+        let reveal_entity = cx.entity();
+
+        div()
+            .h(px(36.0))
+            .px_6()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .border_t_1()
+            .border_color(t::hairline(0.07))
+            .child(div().text_size(px(12.0)).text_color(t::color(tone)).child(self.status.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family("Consolas")
+                            .text_color(t::color(t::TEXT_MUTED))
+                            .child(elapsed),
+                    )
+                    .when(done, |this| {
+                        this.child(ui::text_button("reveal", "打开文件夹", move |_, window, cx| {
+                            reveal_entity.update(cx, |this, cx| this.reveal(window, cx));
+                        }))
+                    }),
+            )
+    }
+}
+/// 组装转换选项：界面状态 → 核心选项，独立成函数便于测试。
+fn build_options(
+    meta: Meta,
+    chapters: ChapterOptions,
+    typography: t2e_core::TypographyOptions,
+    cover: bool,
+) -> ConvertOptions {
+    ConvertOptions { meta, chapters, typography, cover: CoverOptions { enabled: cover, ..Default::default() } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_options;
+    use t2e_core::chapter::{ChapterOptions, DetectionMode};
+    use t2e_core::{Document, Meta};
+
+    #[test]
+    fn options_carry_ui_choices() {
+        let options = build_options(
+            Meta::new("书名"),
+            ChapterOptions { mode: DetectionMode::Auto, max_chapter_chars: 20_000, ..Default::default() },
+            t2e_core::TypographyOptions { indent_em: 3.0, justify: false, ..Default::default() },
+            true,
+        );
+        assert_eq!(options.meta.title, "书名");
+        assert_eq!(options.chapters.max_chapter_chars, 20_000);
+        assert_eq!(options.typography.indent_em, 3.0);
+        assert!(!options.typography.justify);
+        assert!(options.cover.enabled);
+    }
+
+    /// 走一遍界面按钮背后的完整链路：读文件 → 识别章节 → 写 EPUB。
+    #[test]
+    fn converts_sample_book_end_to_end() {
+        let dir = std::env::temp_dir().join("t2e_app_e2e");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("sample.txt");
+        let mut text = String::from("目 录\n");
+        for index in 1..=8 {
+            text.push_str(&format!("第{}章 测试章节\n", index));
+        }
+        text.push('\n');
+        for index in 1..=8 {
+            text.push_str(&format!("第{}章 测试章节\n", index));
+            for _ in 0..6 {
+                text.push_str("　　他抬头看向远处的山峦，心里忽然安静下来。天边的云被风推着走。\n");
+            }
+            text.push('\n');
+        }
+        std::fs::write(&source, text).expect("write sample");
+
+        let document = Document::load(&source).expect("load");
+        let outline = document.outline(&ChapterOptions::default()).expect("outline");
+        assert_eq!(outline.chapters.len(), 8, "目录应被丢弃，正文 8 章");
+
+        let options = build_options(
+            Meta::new("测试书名"),
+            ChapterOptions::default(),
+            t2e_core::TypographyOptions::default(),
+            true,
+        );
+        let target = dir.join("sample.epub");
+        let mut steps = 0usize;
+        let summary = document
+            .convert(&target, &options, &mut |_progress| steps += 1)
+            .expect("convert");
+        assert!(target.exists());
+        assert!(summary.bytes > 10_000, "epub 体积过小：{}", summary.bytes);
+        assert_eq!(summary.chapters, 8);
+        assert!(summary.cover, "应生成封面");
+        assert!(steps > 0, "转换应上报进度");
+    }
+}
