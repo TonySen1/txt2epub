@@ -4,7 +4,6 @@
 
 <img width="1120" height="750" alt="t2e" src="https://github.com/user-attachments/assets/0a7a720c-06b4-4577-806a-4a34dd1a389e" />
 
-界面只有一个任务，所以只回答三件事——文件是什么、章节结构对不对、要不要开始转换。
 
 ## 架构
 
