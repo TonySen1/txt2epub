@@ -14,3 +14,6 @@ path = "src/main.rs"
 t2e-core.workspace = true
 gpui-kit.workspace = true
 rfd.workspace = true
+ureq.workspace = true
+serde_json.workspace = true
+semver.workspace = true

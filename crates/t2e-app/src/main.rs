@@ -4,6 +4,7 @@ mod app;
 mod preview;
 mod theme;
 mod ui;
+mod updater;
 
 use gpui_kit::*;
 

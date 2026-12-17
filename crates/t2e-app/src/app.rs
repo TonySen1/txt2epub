@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use t2e_core::chapter::{ChapterOptions, DetectionMode};
+use crate::updater;
 use t2e_core::{ConvertOptions, CoverOptions, Document, Meta, Outline, Progress, SourceInfo, Summary};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +22,16 @@ enum Stage {
     Converting,
     Done,
     Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available { version: String, url: String },
+    NoAsset,
+    Failed(String),
 }
 
 /// 后台线程与界面之间唯一的通道：只放消息，不碰界面。
@@ -35,6 +46,7 @@ enum Message {
     Progress(usize, usize),
     Finished(Summary),
     Failed(String),
+    Update(Result<updater::Outcome, updater::CheckError>),
 }
 
 impl Bridge {
@@ -70,7 +82,10 @@ pub struct AppRoot {
     indent_em: f32,
     justify: bool,
     cover: bool,
+    /// 用户导入的封面图片
+    cover_image: Option<PathBuf>,
     output: Option<PathBuf>,
+    update: UpdateState,
 
     bridge: Arc<Bridge>,
     cancel: Arc<AtomicBool>,
@@ -106,6 +121,8 @@ impl AppRoot {
             indent_em: 2.0,
             justify: true,
             cover: false,
+            cover_image: None,
+            update: UpdateState::Idle,
             output: None,
             bridge: Arc::new(Bridge::default()),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -127,6 +144,12 @@ impl AppRoot {
         this._subscriptions.push(regex_sub);
 
         this.pump(window, cx);
+
+        // 启动后静默检查一次更新
+        let bridge = this.bridge.clone();
+        updater::spawn_check(updater::CURRENT_VERSION, Some(updater::STARTUP_DELAY), move |result| {
+            bridge.push(Message::Update(result));
+        });
 
         if let Some(path) = preload {
             this.load_path(PathBuf::from(path), window, cx);
@@ -208,6 +231,16 @@ impl AppRoot {
                     self.stage = Stage::Failed;
                     self.error = Some(message);
                     self.status = "转换失败".to_string();
+                }
+                Message::Update(result) => {
+                    self.update = match result {
+                        Ok(updater::Outcome::Available { version, url }) => {
+                            UpdateState::Available { version, url }
+                        }
+                        Ok(updater::Outcome::UpToDate) => UpdateState::UpToDate,
+                        Ok(updater::Outcome::NoAsset) => UpdateState::NoAsset,
+                        Err(error) => UpdateState::Failed(error.message()),
+                    };
                 }
             }
             cx.notify();
@@ -334,6 +367,7 @@ impl AppRoot {
             self.chapter_options_pending(),
             self.typography(),
             self.cover,
+            self.cover_image.clone(),
         );
         let bridge = self.bridge.clone();
         self.cancel.store(false, Ordering::SeqCst);
@@ -391,6 +425,55 @@ impl AppRoot {
             let path = summary.output.clone();
             let mut command = std::process::Command::new("explorer.exe");
             command.arg(format!("/select,{}", path.display()));
+            let _ = command.spawn();
+        }
+    }
+
+    /// 选择一张本地图片作为封面（PNG / JPEG）。先校验再采用，失败时把原因写入错误条。
+    fn choose_cover_image(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("图片", &["png", "jpg", "jpeg"])
+            .set_title("选择封面图片")
+            .pick_file();
+        let Some(path) = picked else { return };
+        match t2e_core::cover::from_file(&path) {
+            Ok(image) => {
+                self.cover_image = Some(path);
+                self.error = None;
+                self.status = format!("封面已导入 · {}×{}", image.width, image.height);
+            }
+            Err(error) => {
+                self.cover_image = None;
+                self.error = Some(format!("封面：{error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_cover_image(&mut self, cx: &mut Context<Self>) {
+        self.cover_image = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// 手动重新检查更新（右下角提示被点击时）。
+    fn recheck_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateState::Checking) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        let bridge = self.bridge.clone();
+        updater::spawn_check(updater::CURRENT_VERSION, None, move |result| {
+            bridge.push(Message::Update(result));
+        });
+        cx.notify();
+    }
+
+    /// 打开新版本发布页（系统浏览器）。
+    fn open_release_page(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if let UpdateState::Available { url, .. } = &self.update {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "start", "", url]);
             let _ = command.spawn();
         }
     }
@@ -757,6 +840,8 @@ impl AppRoot {
         let indent_entity_3 = cx.entity();
         let justify_entity = cx.entity();
         let cover_entity = cx.entity();
+        let cover_pick_entity = cx.entity();
+        let cover_clear_entity = cx.entity();
         let output_entity = cx.entity();
 
         div()
@@ -781,6 +866,58 @@ impl AppRoot {
                     .child(div().w_full().child(Input::new(&self.title_input)))
                     .child(div().w_full().child(Input::new(&self.author_input)))
                     .child(div().w_full().child(Input::new(&self.lang_input))),
+            )
+            // 封面（放在元数据下面）
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::section_label("封面"))
+                    .when(self.cover_image.is_some(), |this| {
+                        let name = self
+                            .cover_image
+                            .as_ref()
+                            .and_then(|path| path.file_name())
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("已选择图片")
+                            .to_string();
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t::color(t::TEXT))
+                                        .child(name),
+                                )
+                                .child(ui::text_button("cover-clear", "移除", move |_, _, cx| {
+                                    cover_clear_entity.update(cx, |this, cx| this.clear_cover_image(cx));
+                                })),
+                        )
+                    })
+                    .when(self.cover_image.is_none(), |this| {
+                        this.child(div().flex().flex_row().items_center().child(
+                            ui::text_button("cover-pick", "选择图片…", move |_, window, cx| {
+                                cover_pick_entity
+                                    .update(cx, |this, cx| this.choose_cover_image(window, cx));
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t::color(t::TEXT_MUTED))
+                            .child(if self.cover_image.is_some() {
+                                "使用导入的封面，自动生成已让位"
+                            } else {
+                                "PNG 或 JPEG，建议竖版 1200×1800"
+                            }),
+                    ),
             )
             // 章节识别
             .child(
@@ -913,6 +1050,47 @@ impl AppRoot {
         let elapsed = if self.elapsed_ms > 0 { format!("{} ms", self.elapsed_ms) } else { String::new() };
         let done = self.stage == Stage::Done;
         let reveal_entity = cx.entity();
+        let hint_entity = cx.entity();
+        let version_entity = cx.entity();
+
+        let (hint_text, hint_tone) = match &self.update {
+            UpdateState::Idle => (String::new(), t::TEXT_MUTED),
+            UpdateState::Checking => ("正在检查更新…".to_string(), t::TEXT_MUTED),
+            UpdateState::UpToDate => ("已是最新".to_string(), t::TEXT_MUTED),
+            UpdateState::Available { version, .. } => (format!("有新版本 v{version}"), t::ACCENT),
+            UpdateState::NoAsset => ("有新版本发布，暂无安装包".to_string(), t::TEXT_MUTED),
+            UpdateState::Failed(reason) => (format!("检查更新失败：{reason}，点击重试"), t::TEXT_MUTED),
+        };
+        let hint_clickable = !matches!(self.update, UpdateState::Idle | UpdateState::Checking);
+        let update_hint = div()
+            .id("update-hint")
+            .text_size(px(11.5))
+            .text_color(t::color(hint_tone))
+            .px_1()
+            .child(hint_text)
+            .when(hint_clickable, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.text_color(t::color(t::TEXT)))
+                    .on_click(move |_, window, cx| {
+                        hint_entity.update(cx, |this, cx| {
+                            if matches!(this.update, UpdateState::Available { .. }) {
+                                this.open_release_page(window, cx);
+                            } else {
+                                this.recheck_update(cx);
+                            }
+                        });
+                    })
+            });
+        let version_label = div()
+            .id("version-label")
+            .text_size(px(11.0))
+            .font_family("Consolas")
+            .text_color(t::color(t::TEXT_MUTED))
+            .px_1()
+            .cursor_pointer()
+            .hover(|style| style.text_color(t::color(t::TEXT)))
+            .on_click(move |_, _, cx| version_entity.update(cx, |this, cx| this.recheck_update(cx)))
+            .child(format!("v{}", updater::CURRENT_VERSION));
 
         div()
             .h(px(36.0))
@@ -941,7 +1119,9 @@ impl AppRoot {
                         this.child(ui::text_button("reveal", "打开文件夹", move |_, window, cx| {
                             reveal_entity.update(cx, |this, cx| this.reveal(window, cx));
                         }))
-                    }),
+                    })
+                    .child(update_hint)
+                    .child(version_label),
             )
     }
 }
@@ -951,8 +1131,14 @@ fn build_options(
     chapters: ChapterOptions,
     typography: t2e_core::TypographyOptions,
     cover: bool,
+    cover_image: Option<PathBuf>,
 ) -> ConvertOptions {
-    ConvertOptions { meta, chapters, typography, cover: CoverOptions { enabled: cover, ..Default::default() } }
+    ConvertOptions {
+        meta,
+        chapters,
+        typography,
+        cover: CoverOptions { enabled: cover, image: cover_image, ..Default::default() },
+    }
 }
 
 #[cfg(test)]
@@ -968,12 +1154,14 @@ mod tests {
             ChapterOptions { mode: DetectionMode::Auto, max_chapter_chars: 20_000, ..Default::default() },
             t2e_core::TypographyOptions { indent_em: 3.0, justify: false, ..Default::default() },
             true,
+            Some(std::path::PathBuf::from("cover.png")),
         );
         assert_eq!(options.meta.title, "书名");
         assert_eq!(options.chapters.max_chapter_chars, 20_000);
         assert_eq!(options.typography.indent_em, 3.0);
         assert!(!options.typography.justify);
         assert!(options.cover.enabled);
+        assert_eq!(options.cover.image.as_deref(), Some(std::path::Path::new("cover.png")));
     }
 
     /// 走一遍界面按钮背后的完整链路：读文件 → 识别章节 → 写 EPUB。
@@ -1005,6 +1193,7 @@ mod tests {
             ChapterOptions::default(),
             t2e_core::TypographyOptions::default(),
             true,
+            None,
         );
         let target = dir.join("sample.epub");
         let mut steps = 0usize;

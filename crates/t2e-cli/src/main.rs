@@ -108,6 +108,7 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
     let mut author: Option<String> = None;
     let mut language: Option<String> = Some("zh".to_string());
     let mut cover = false;
+    let mut cover_image: Option<String> = None;
     let mut quiet = false;
     let mut indent = 2.0_f32;
     let mut justify = true;
@@ -128,6 +129,7 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
         match flag {
             "--help" | "-h" => return Ok(None),
             "--cover" => cover = true,
+            "--cover-image" => cover_image = Some(take_value(&mut index, args, inline, flag)?),
             "--quiet" | "-q" => quiet = true,
             "--no-justify" => justify = false,
             "--justify" => justify = true,
@@ -223,7 +225,7 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
         meta,
         chapters: chapter_options,
         typography: TypographyOptions { indent_em: indent, justify, ..TypographyOptions::default() },
-        cover: CoverOptions { enabled: cover, ..CoverOptions::default() },
+        cover: CoverOptions { enabled: cover, image: cover_image.map(std::path::PathBuf::from), ..CoverOptions::default() },
     };
 
     Ok(Some(Parsed { input, output, options, quiet }))
@@ -249,7 +251,8 @@ txt2epub {} — 纯文本转 EPUB 3
   --title <T>       书名，默认取文件名
   --author <A>      作者，默认“{AUTHOR_FALLBACK}”
   --lang <L>        语言标签，默认 zh
-  --cover           生成封面图
+  --cover           按书名自动生成封面
+  --cover-image <P> 导入指定图片作为封面（PNG/JPEG），优先于 --cover
   --indent <N>      段首缩进（em），默认 2
   --no-justify      关闭两端对齐
   --max-chars <N>   单章最大字数，默认 40000

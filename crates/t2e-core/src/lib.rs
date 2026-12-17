@@ -138,11 +138,13 @@ impl TypographyOptions {
 pub struct CoverOptions {
     pub enabled: bool,
     pub accent: String,
+    /// 用户导入的封面图（PNG/JPEG）；设置后优先于自动生成
+    pub image: Option<PathBuf>,
 }
 
 impl Default for CoverOptions {
     fn default() -> Self {
-        Self { enabled: false, accent: cover::ACCENT.to_string() }
+        Self { enabled: false, accent: cover::ACCENT.to_string(), image: None }
     }
 }
 
@@ -300,7 +302,13 @@ impl Document {
             chars: outline.total_chars,
         });
 
-        let cover_image = if options.cover.enabled {
+        let cover_image = if let Some(path) = options.cover.image.as_deref() {
+            progress(Progress::Cover);
+            Some(
+                cover::from_file(path)
+                    .map_err(|error| Error::InvalidInput(format!("封面：{error}")))?,
+            )
+        } else if options.cover.enabled {
             progress(Progress::Cover);
             let design = cover::CoverDesign {
                 title: options.meta.title.clone(),
@@ -425,6 +433,45 @@ mod tests {
 
         let data = std::fs::read(&output).unwrap();
         assert_eq!(&data[..4], b"PK\x03\x04");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn imported_cover_is_embedded_and_uses_image_media_type() {
+        let dir = std::env::temp_dir().join("t2e_import_cover");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cover_path = dir.join("my-cover.png");
+        let pixmap = tiny_skia::Pixmap::new(40, 60).unwrap();
+        std::fs::write(&cover_path, pixmap.encode_png().unwrap()).unwrap();
+
+        let document = Document::from_text("第一章 起\n正文一。\n\n第二章 承\n正文二。\n");
+        let output = dir.join("book.epub");
+        let options = ConvertOptions {
+            meta: Meta::new("导入封面测试"),
+            cover: CoverOptions { enabled: false, image: Some(cover_path), ..Default::default() },
+            ..Default::default()
+        };
+        let mut ignore = |_: Progress| {};
+        let summary = document.convert(&output, &options, &mut ignore).unwrap();
+        assert!(summary.cover, "导入封面应被写入");
+
+        let data = std::fs::read(&output).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("OEBPS/images/cover.png"), "包内应有封面图条目");
+        assert!(text.contains("OEBPS/text/cover.xhtml"), "包内应有封面页");
+
+        // 无效图片应给出明确错误而不是静默丢弃封面
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        let bad_options = ConvertOptions {
+            meta: Meta::new("坏封面"),
+            cover: CoverOptions { image: Some(bad), ..Default::default() },
+            ..Default::default()
+        };
+        let error = document.convert(&output, &bad_options, &mut ignore).unwrap_err();
+        assert!(error.to_string().contains("封面"), "错误信息应指向封面问题: {error}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

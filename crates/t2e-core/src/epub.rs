@@ -72,7 +72,7 @@ pub fn write(
     zip.deflate("META-INF/container.xml", container_xml().as_bytes())?;
     zip.deflate(
         "OEBPS/content.opf",
-        package_document(meta, &identifier, language, &stamp, chapters, cover.is_some()).as_bytes(),
+        package_document(meta, &identifier, language, &stamp, chapters, cover).as_bytes(),
     )?;
     zip.deflate("OEBPS/nav.xhtml", nav_document(meta, language, chapters, cover.is_some()).as_bytes())?;
     zip.deflate("OEBPS/toc.ncx", ncx_document(meta, &identifier, language, chapters).as_bytes())?;
@@ -80,9 +80,12 @@ pub fn write(
 
     // 3. 封面
     if let Some(image) = cover {
-        // PNG 已经是压缩数据，再 deflate 只会变大，直接存储
-        zip.store("OEBPS/images/cover.png", &image.bytes)?;
-        zip.deflate("OEBPS/text/cover.xhtml", cover_document(meta, language).as_bytes())?;
+        // 图片本身已压缩，再 deflate 只会变大，直接存储
+        zip.store(&format!("OEBPS/images/{}", image.file_name()), &image.bytes)?;
+        zip.deflate(
+            "OEBPS/text/cover.xhtml",
+            cover_document(meta, language, image).as_bytes(),
+        )?;
     }
 
     // 4. 章节
@@ -290,11 +293,12 @@ fn package_document(
     language: &str,
     stamp: &str,
     chapters: &[Chapter],
-    has_cover: bool,
+    cover: Option<&CoverImage>,
 ) -> String {
     let title = meta.title.trim();
     let title = if title.is_empty() { "未命名" } else { title };
     let author = meta.author.trim();
+    let has_cover = cover.is_some();
 
     let mut out = String::with_capacity(2048);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -337,9 +341,12 @@ fn package_document(
     out.push_str("    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n");
     out.push_str("    <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n");
     out.push_str("    <item id=\"css\" href=\"css/book.css\" media-type=\"text/css\"/>\n");
-    if has_cover {
-        out.push_str(
-            "    <item id=\"cover-image\" href=\"images/cover.png\" media-type=\"image/png\" properties=\"cover-image\"/>\n",
+    if let Some(image) = cover {
+        let _ = writeln!(
+            out,
+            "    <item id=\"cover-image\" href=\"images/{}\" media-type=\"{}\" properties=\"cover-image\"/>",
+            image.file_name(),
+            image.media_type
         );
         out.push_str(
             "    <item id=\"cover-page\" href=\"text/cover.xhtml\" media-type=\"application/xhtml+xml\"/>\n",
@@ -436,19 +443,27 @@ fn ncx_document(meta: &Meta, identifier: &str, language: &str, chapters: &[Chapt
     out
 }
 
-fn cover_document(meta: &Meta, language: &str) -> String {
+fn cover_document(meta: &Meta, language: &str, image: &CoverImage) -> String {
     let book_title = meta.title.trim();
     let book_title = if book_title.is_empty() { "未命名" } else { book_title };
 
     let mut out = String::new();
+    let viewport = if image.width > 0 && image.height > 0 {
+        Some(format!("<meta name=\"viewport\" content=\"width={}, height={}\"/>", image.width, image.height))
+    } else {
+        None
+    };
     out.push_str(&xhtml_head(
         &format!("封面 - {book_title}"),
         language,
         Some("../css/book.css"),
-        Some("<meta name=\"viewport\" content=\"width=1200, height=1800\"/>"),
+        viewport.as_deref(),
     ));
     out.push_str("<body class=\"cover-page\">\n");
-    out.push_str("  <div class=\"cover\"><img src=\"../images/cover.png\" alt=\"封面\"/></div>\n");
+    out.push_str(&format!(
+        "  <div class=\"cover\"><img src=\"../images/{}\" alt=\"封面\"/></div>\n",
+        image.file_name()
+    ));
     out.push_str("</body>\n</html>\n");
     out
 }
