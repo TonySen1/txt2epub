@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/t2e-core", "crates/t2e-cli", "crates/t2e-app"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false

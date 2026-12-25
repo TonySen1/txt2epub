@@ -42,18 +42,6 @@ pub enum CheckError {
     Invalid,
 }
 
-impl CheckError {
-    /// 给界面显示的一句话说明。
-    pub fn message(&self) -> String {
-        match self {
-            CheckError::Network(_) => "网络不可用，稍后可重试".to_string(),
-            CheckError::RateLimited => "请求过于频繁，稍后再试".to_string(),
-            CheckError::Http(code) => format!("更新服务返回 {code}"),
-            CheckError::Invalid => "更新信息格式异常".to_string(),
-        }
-    }
-}
-
 /// 发布信息（只看本渠道需要的字段）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {

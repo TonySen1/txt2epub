@@ -212,3 +212,34 @@ pub fn window_button(
         .when(!cfg!(target_os = "windows"), |this| this.on_click(on_click))
         .child(Icon::new(icon).size(px(15.0)))
 }
+
+/// 状态栏上的中英切换：显示「中 / EN」，当前语言高亮，点击切换。
+pub fn lang_toggle(
+    zh: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let active = t::color(t::TEXT);
+    let idle = t::color(t::TEXT_MUTED);
+    let label = |text: &'static str, selected: bool| {
+        div()
+            .text_color(if selected { active } else { idle })
+            .when(selected, |this| this.font_weight(FontWeight::SEMIBOLD))
+            .child(text)
+    };
+    div()
+        .id("lang-toggle")
+        .h(px(22.0))
+        .px_2()
+        .rounded(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .text_size(px(11.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(t::color(t::RAISED)))
+        .on_click(on_click)
+        .child(label("中", zh))
+        .child(div().text_color(idle).child("/"))
+        .child(label("EN", !zh))
+}
