@@ -1,8 +1,10 @@
-# TXT to EPUB
+
+
+## TXT to EPUB
 
 把纯文本小说转成 EPUB 3 的桌面工具：Rust 核心 + GPUI 界面。
 
-<img width="1120" height="750" alt="t2e" src="https://github.com/user-attachments/assets/0a7a720c-06b4-4577-806a-4a34dd1a389e" />
+<img width="1120" height="719" alt="t2e" src="https://github.com/user-attachments/assets/6a5de894-2e00-46fe-b4d4-836b1eea0c68" />
 
 
 ## 架构
