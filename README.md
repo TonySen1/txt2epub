@@ -1,8 +1,10 @@
-# TXT to EPUB
+
+
+## TXT to EPUB
 
 一款现代化界面的把纯文本小说转成 EPUB 3 的桌面工具：Rust 核心 + GPUI 界面。
 
-<img width="1120" height="719" alt="TXT to EPUB 主窗口：自绘标题栏、空态拖放卡片、右栏设置与状态栏中英切换" src="docs/main-window.png" />
+<img width="1120" height="719" alt="t2e" src="https://github.com/user-attachments/assets/6a5de894-2e00-46fe-b4d4-836b1eea0c68" />
 
 
 ## 架构
