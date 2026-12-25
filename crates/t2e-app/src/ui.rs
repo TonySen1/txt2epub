@@ -3,6 +3,7 @@
 use crate::theme as t;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use gpui_kit::component::{Icon, IconName};
 
 pub fn h_flex_row() -> Div {
     div().flex().flex_row().items_center()
@@ -184,4 +185,30 @@ pub fn stat_row(label: impl Into<SharedString>, value: impl Into<SharedString>) 
                 .text_color(t::color(t::TEXT))
                 .child(value.into()),
         )
+}
+
+/// 自绘标题栏上的窗口控制按钮（最小化 / 最大化 / 关闭）。
+/// Windows 下注册为窗口控制区，由系统处理点击与非客户区命中；其余平台自行派发点击。
+pub fn window_button(
+    id: &'static str,
+    icon: IconName,
+    area: WindowControlArea,
+    close: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = t::color(if close { t::DANGER } else { t::RAISED });
+    let hover_fg = if close { rgb(0xFFFFFF) } else { t::color(t::TEXT) };
+    div()
+        .id(id)
+        .w(px(40.0))
+        .h(px(32.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(t::color(t::TEXT_SECONDARY))
+        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+        .when(cfg!(target_os = "windows"), |this| this.window_control_area(area))
+        .when(!cfg!(target_os = "windows"), |this| this.on_click(on_click))
+        .child(Icon::new(icon).size(px(15.0)))
 }

@@ -4,6 +4,7 @@ use crate::preview::{self, Block};
 use crate::theme as t;
 use crate::ui;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -480,25 +481,39 @@ impl AppRoot {
 }
 
 impl Render for AppRoot {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = matches!(self.stage, Stage::Ready | Stage::Done);
         let converting = self.stage == Stage::Converting;
 
+        let maximized = window.is_maximized();
         let header = div()
             .h(px(56.0))
-            .px_6()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .border_b_1()
             .border_color(t::hairline(0.07))
             .child(
+                // 自绘标题栏的拖拽区：只覆盖品牌字标和中间的空白，不放任何可点控件，
+                // 否则 Windows 命中测试会把控件当成标题栏（HTCAPTION）吞掉点击。
                 div()
+                    .id("titlebar-drag")
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(24.0))
+                    .when(cfg!(target_os = "windows"), |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    })
+                    .when(!cfg!(target_os = "windows"), |this| {
+                        this.on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move()
+                        })
+                    })
                     .child(
                         div()
                             .text_size(px(15.0))
@@ -522,6 +537,7 @@ impl Render for AppRoot {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .pr(px(12.0))
                     .child(ui::action_button("open", "打开 TXT", false, !converting, move |_, window, cx| {
                         open_entity.update(cx, |this, cx| this.choose_file(window, cx));
                     }))
@@ -535,7 +551,37 @@ impl Render for AppRoot {
                             convert_entity.update(cx, |this, cx| this.start_convert(window, cx));
                         }))
                     })
-            });
+            })
+            // 窗口控制按钮：Windows 下交给系统按命中区处理最小化 / 最大化 / 关闭。
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pr(px(16.0))
+                    .child(ui::window_button(
+                        "win-min",
+                        IconName::WindowMinimize,
+                        WindowControlArea::Min,
+                        false,
+                        |_, window, _| window.minimize_window(),
+                    ))
+                    .child(ui::window_button(
+                        "win-max",
+                        if maximized { IconName::WindowRestore } else { IconName::WindowMaximize },
+                        WindowControlArea::Max,
+                        false,
+                        |_, window, _| window.zoom_window(),
+                    ))
+                    .child(ui::window_button(
+                        "win-close",
+                        IconName::WindowClose,
+                        WindowControlArea::Close,
+                        true,
+                        |_, window, _| window.remove_window(),
+                    )),
+            );
 
         let (index, total) = self.writing;
         let fraction = if total == 0 { 0.0 } else { index as f32 / total as f32 };
@@ -552,6 +598,7 @@ impl Render for AppRoot {
             .overflow_hidden()
             .gap_4()
             .p_6()
+            .when(self.info.is_none(), |this| this.items_center().justify_center())
             .child(file_card)
             .when(has_outline, |this| {
                 this.child(
@@ -616,8 +663,20 @@ impl AppRoot {
     }
 
     fn render_file_card(&self) -> Div {
-        let card = div().w_full().rounded(px(10.0)).bg(t::color(t::SURFACE)).p_6();
-        let card = if self.info.is_none() { card.min_h(px(240.0)) } else { card };
+        let empty = self.info.is_none();
+        // 有文件：卡片通栏铺底；空态：拖放区只保留红框大小的一块居中背景。
+        let card = if empty {
+            div()
+                .w(px(360.0))
+                .h(px(200.0))
+                .rounded(px(10.0))
+                .bg(t::color(t::SURFACE))
+                .p_6()
+                .flex()
+                .flex_col()
+        } else {
+            div().w_full().rounded(px(10.0)).bg(t::color(t::SURFACE)).p_6()
+        };
 
         match (&self.info, &self.outline) {
             (Some(info), _) => {
@@ -663,10 +722,10 @@ impl AppRoot {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .py_10()
                     .child(
                         div()
                             .text_size(px(14.0))
@@ -845,7 +904,7 @@ impl AppRoot {
         let output_entity = cx.entity();
 
         div()
-            .w(px(320.0))
+            .w(px(240.0))
             .flex_shrink_0()
             .min_h_0()
             .overflow_hidden()

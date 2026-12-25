@@ -16,14 +16,16 @@ fn main() {
     application.run(move |cx| {
         gpui_kit::init(cx);
         theme::install(cx);
-
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1120.0), px(720.0)), cx)),
             window_min_size: Some(size(px(960.0), px(620.0))),
+            // 自绘标题栏：隐藏系统标题栏，由应用 header 承担拖拽与窗口控制（见 render 中的 titlebar-drag）。
             titlebar: Some(TitlebarOptions {
                 title: Some("TXT to EPUB".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
+            app_owns_titlebar_drag: true,
             ..Default::default()
         };
 
